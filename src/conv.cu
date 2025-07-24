@@ -19,30 +19,50 @@ KernelConfig get_kernel_config<int8_t>() {
 template <>
 __global__ void conv2d_cuda_kernel<int8_t, int>(const int8_t *__restrict__ a, const int8_t *__restrict__ w,
                                                 int8_t *__restrict__ b) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int j = blockIdx.y * blockDim.y + threadIdx.y;
-    if (i < size && j < size) {
+    int tile_size = 4;//每个block处理4*R*S*C的数据
+    const int id_in_grid = gridDim.x * blockIdx.y + blockIdx.x;
+     __shared__ int8_t sm[4*3*3*128];
+    if(tile_size * id_in_grid < K * R * S *C){
+         int thread_load = tile_size * R * S * C / 256;//每个线程负责加载18个数据进入共享内存中
+
+         int id_in_block = blockDim.x * threadIdx.y + threadIdx.x; 
+
+         for(int t = 0 ; t < thread_load ; t += 1){
+            sm[thread_load * id_in_block + t] = static_cast<int>(w[thread_load * (256 * id_in_grid + id_in_block) + t]);
+        }
+        __syncthreads();
+
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        const int j = blockIdx.y * blockDim.y + threadIdx.y;
+
         for (int n = 0; n < N; ++n) {
-            for (int k = 0; k < K; ++k) {
+            for (int k = tile_size * id_in_grid; k < tile_size * (id_in_grid + 1); ++k) {
                 int result = 0;
+                int k_local = k - tile_size * id_in_grid; // 在共享内存中的通道编号
                 for (int c = 0; c < C; ++c) {
                     int x = i - R / 2, y = j - S / 2;
                     for (int r = 0; r < R; ++r) {
                         for (int s = 0; s < S; ++s) {
                             if (!(x < 0 || x >= size || y < 0 || y >= size)) {
-                                result += static_cast<int>(a(n, x, y, c)) * static_cast<int>(w(k, r, s, c));
-                            }
-                            y++;
-                        }
-                        x++;
-                        y -= S;
+                                int a_val = static_cast<int>(a(n, x, y, c));
+                                int w_idx = k_local * R * S * C + r * S * C + s * C + c;
+                                int w_val = static_cast<int>(sm[w_idx]);
+                                result += a_val * w_val;
                     }
+                    y++;
                 }
-                b(n, i, j, k) = static_cast<int8_t>(result);
+                x++;
+                y -= S;
             }
         }
+        b(n, i, j, k) = static_cast<int8_t>(result);
     }
 }
+
+    }
+}
+
+
 
 // HALF
 template <>
