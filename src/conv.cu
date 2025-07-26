@@ -10,7 +10,7 @@ static constexpr int BLOCK = 16;
 template <>
 KernelConfig get_kernel_config<int8_t>() {
     KernelConfig config;
-    config.grid = dim3((H + BLOCK - 1) / BLOCK, (W + BLOCK - 1) / BLOCK);
+    config.grid = dim3((H + BLOCK- 1) / BLOCK, (W + BLOCK - 1) / BLOCK, N);
     config.block = dim3(BLOCK, BLOCK);
     config.shared_memory_size = 0;  // Use default shared memory size
     return config;
@@ -19,46 +19,48 @@ KernelConfig get_kernel_config<int8_t>() {
 template <>
 __global__ void conv2d_cuda_kernel<int8_t, int>(const int8_t *__restrict__ a, const int8_t *__restrict__ w,
                                                 int8_t *__restrict__ b) {
-    int tile_size = 4;//每个block处理4*R*S*C的数据
-    const int id_in_grid = gridDim.x * blockIdx.y + blockIdx.x;
-     __shared__ int8_t sm[4*3*3*128];
-    if(tile_size * id_in_grid < K * R * S *C){
-         int thread_load = tile_size * R * S * C / 256;//每个线程负责加载18个数据进入共享内存中
+    const int i_out = blockIdx.x * blockDim.x + threadIdx.x;  // output i
+    const int j_out = blockIdx.y * blockDim.y + threadIdx.y;  // output j
+    const int n = blockIdx.z;
 
-         int id_in_block = blockDim.x * threadIdx.y + threadIdx.x; 
+    const int tile_h = BLOCK + R;
+    const int tile_w = BLOCK + S;
 
-         for(int t = 0 ; t < thread_load ; t += 1){
-            sm[thread_load * id_in_block + t] = static_cast<int>(w[thread_load * (256 * id_in_grid + id_in_block) + t]);
-        }
-        __syncthreads();
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
 
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        const int j = blockIdx.y * blockDim.y + threadIdx.y;
+    __shared__ int8_t tile_a_shared[BLOCK + R][BLOCK + S][C];
 
-        for (int n = 0; n < N; ++n) {
-            for (int k = tile_size * id_in_grid; k < tile_size * (id_in_grid + 1); ++k) {
-                int result = 0;
-                int k_local = k - tile_size * id_in_grid; // 在共享内存中的通道编号
-                for (int c = 0; c < C; ++c) {
-                    int x = i - R / 2, y = j - S / 2;
-                    for (int r = 0; r < R; ++r) {
-                        for (int s = 0; s < S; ++s) {
-                            if (!(x < 0 || x >= size || y < 0 || y >= size)) {
-                                int a_val = static_cast<int>(a(n, x, y, c));
-                                int w_idx = k_local * R * S * C + r * S * C + s * C + c;
-                                int w_val = static_cast<int>(sm[w_idx]);
-                                result += a_val * w_val;
-                    }
-                    y++;
+    for (int c = 0; c < C; ++c) {
+      for (int i = tx; i < tile_h; i += BLOCK) {
+            for (int j = ty; j < tile_w; j += BLOCK) {
+                int x = blockIdx.x * BLOCK - R / 2 + i;
+                int y = blockIdx.y * BLOCK - S / 2 + j;
+                if (x >= 0 && x < H && y >= 0 && y < W) {
+                    tile_a_shared[i][j][c] = a[n * H * W * C + x * W * C + y * C + c];
+                } else {
+                    tile_a_shared[i][j][c] = 0;
                 }
-                x++;
-                y -= S;
             }
         }
-        b(n, i, j, k) = static_cast<int8_t>(result);
+    }
+
+    __syncthreads();
+
+    if (i_out < H && j_out < W) {
+            for (int k = 0; k < K; ++k) {
+                int result = 0;
+                for (int r = 0; r < R; ++r) { 
+                    for (int s = 0; s < S; ++s) {
+                        for (int c = 0; c < C; c += 4) {
+                            int32_t a_packed = *reinterpret_cast<const int32_t*>(&tile_a_shared[tx + r][ty + s][c]);
+                            int32_t w_packed = *reinterpret_cast<const int32_t*>(&w[k * R * S * C + r * S * C + s * C + c]);
+                            result = __dp4a(a_packed, w_packed, result);
+        }
     }
 }
-
+    b[n * size * size * K + i_out * size * K + j_out * K + k] = static_cast<int8_t>(result);
+    }
     }
 }
 
@@ -82,7 +84,7 @@ __global__ void conv2d_cuda_kernel<half_t, float>(const half_t *__restrict__ a, 
     if (i < size && j < size) {
         for (int n = 0; n < N; ++n) {
             for (int k = 0; k < K; ++k) {
-                float result = 0;
+                int result = 0;
                 for (int c = 0; c < C; ++c) {
                     int x = i - R / 2, y = j - S / 2;
                     for (int r = 0; r < R; ++r) {
