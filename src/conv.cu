@@ -35,7 +35,8 @@ __global__ void conv2d_cuda_kernel<int8_t, int>(const int8_t *__restrict__ a, co
 
     int result_acc[128] = {0};
 
-    __shared__ int8_t tile_a_shared[BLOCK + R][BLOCK + S][C_tile];
+    __shared__ alignas(4) int8_t tile_a_shared[BLOCK + R][BLOCK + S][C_tile];
+    __shared__ alignas(4) int8_t tile_w_shared[2][R][S][C_tile];
 
     for (int c_base = 0; c_base < C; c_base += C_tile) {
         for (int i = index_x; i < tile_h; i += BLOCK) {
@@ -55,39 +56,59 @@ __global__ void conv2d_cuda_kernel<int8_t, int>(const int8_t *__restrict__ a, co
 
         __syncthreads();
 
-        __shared__ int8_t tile_w_shared[R][S][C_tile];
+        int thisrun = 0;
+        int nextrun = 1;
 
-        for (int k = 0; k < K; ++k) {
-
+        if(index_y == 0){
             for (int r = 0; r < R; ++r) {
                 for (int s = 0; s < S; ++s) {
                     for (int c = index_x; c < C_tile; c += BLOCK) {
                         int c_idx = c_base + c;
                         if (c_idx < C) {
-                            tile_w_shared[r][s][c] = w(k,r,s,c_idx);
+                            tile_w_shared[thisrun][r][s][c] = w(0,r,s,c_idx);
                         } else {
-                            tile_w_shared[r][s][c] = 0;
+                            tile_w_shared[thisrun][r][s][c] = 0;
                         }
                     }
                 }
             }
+        }//第一次加载
+        
+        __syncthreads();
 
-            __syncthreads();
+        for (int k = 0; k < K; ++k) {
+            if(index_y == 0 && k < K - 1){
+                for (int r = 0; r < R; ++r) {
+                    for (int s = 0; s < S; ++s) {
+                        for (int c = index_x; c < C_tile; c += BLOCK) {
+                            int c_idx = c_base + c;
+                            if (c_idx < C) {
+                                tile_w_shared[nextrun][r][s][c] = w(k+1,r,s,c_idx);
+                            } else {
+                                tile_w_shared[nextrun][r][s][c] = 0;
+                            }
+                        }
+                    }
+                }
+            }
 
             for (int r = 0; r < R; ++r) {
                 for (int s = 0; s < S; ++s) {
                     #pragma unroll
                     for (int c = 0; c < C_tile; c += 4) {
                         int32_t a_packed = *reinterpret_cast<const int32_t*>(&tile_a_shared[index_x + r][index_y + s][c]);
-                        int32_t w_packed = *reinterpret_cast<const int32_t*>(&tile_w_shared[r][s][c]);
+                        int32_t w_packed = *reinterpret_cast<const int32_t*>(&tile_w_shared[thisrun][r][s][c]);
                         result_acc[k] = __dp4a(a_packed, w_packed, result_acc[k]);
                     }
                 }
             }
             __syncthreads();
+            thisrun ^= 1;
+            nextrun ^= 1;
         }
     }
     if (i_out < H && j_out < W){
+        #pragma unroll
         for (int k = 0; k < K; ++k) {
             b(n,i_out,j_out,k) = static_cast<int8_t>(result_acc[k]);
         }
